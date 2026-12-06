@@ -9,21 +9,21 @@ from .observe import EventStore
 
 log = logging.getLogger(__name__)
 
-# lsof -nP line: Cursor  12345 user  12u  IPv4 0x..  0t0  TCP 10.0.0.1:54321->34.1.2.3:443 (ESTABLISHED)
-_LSOF_RE = re.compile(
-    r"^(?P<proc>\S+)\s+(?P<pid>\d+)\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+"
-    r"TCP\s+\S+->(?P<ip>[0-9.]+):(?P<port>\d+)\s+\((?P<state>[^)]+)\)"
+# lsof NAME 段；NODE 列常为空，不能写死列数
+_LSOF_TCP_RE = re.compile(
+    r"TCP\s+\S+->(?P<ip>[0-9a-fA-F.:]+):(?P<port>\d+)\s+\((?P<state>[^)]+)\)"
 )
 
 
 def sample_cursor_peers() -> list[dict[str, str]]:
     """Return established TCP peers of Cursor-related processes (best-effort)."""
     try:
-        out = subprocess.check_output(
+        # macOS lsof 在进程名/路径含非 UTF-8 时，text=True 会直接炸；用 bytes 再宽松解码
+        raw = subprocess.check_output(
             ["lsof", "-nP", "-iTCP:443", "-sTCP:ESTABLISHED"],
-            text=True,
             stderr=subprocess.DEVNULL,
         )
+        out = raw.decode("utf-8", errors="replace")
     except (subprocess.CalledProcessError, FileNotFoundError, OSError) as exc:
         log.debug("lsof failed: %s", exc)
         return []
@@ -33,13 +33,15 @@ def sample_cursor_peers() -> list[dict[str, str]]:
     for line in out.splitlines()[1:]:
         if not re.search(r"(?i)cursor", line):
             continue
-        m = _LSOF_RE.match(line)
-        if not m:
-            continue
-        if m.group("state") != "ESTABLISHED":
+        m = _LSOF_TCP_RE.search(line)
+        if not m or m.group("state") != "ESTABLISHED":
             continue
         ip = m.group("ip")
-        proc = m.group("proc")
+        # 只要公网/池内对照用的对端；本机代理回路不算「用上 API」
+        if ip.startswith("127.") or ip == "::1":
+            continue
+        parts = line.split()
+        proc = parts[0] if parts else "Cursor"
         key = (proc, ip)
         if key in seen:
             continue
@@ -59,26 +61,35 @@ class PeerWatcher:
         known_ips: Callable[[], set[str]],
         ip_to_host: Callable[[str], str | None],
         stop_event,
+        on_cursor_peer: Callable[[], None] | None = None,
     ) -> None:
         self.store = store
         self.interval = interval
         self.known_ips = known_ips
         self.ip_to_host = ip_to_host
         self._stop = stop_event
+        self._on_cursor_peer = on_cursor_peer
         self._last_keys: set[tuple[str, str]] = set()
 
     def run_once(self) -> None:
         peers = sample_cursor_peers()
         known = self.known_ips()
         current: set[tuple[str, str]] = set()
+        saw_cursor = False
         for p in peers:
             ip = p["ip"]
-            # Prefer IPs we know from pool; still record unknown Cursor :443 peers lightly
-            if known and ip not in known:
-                # skip unrelated Cursor HTTPS (analytics etc.) when we have a known set
-                continue
             key = (p["process"], ip)
             current.add(key)
+            saw_cursor = True
+            # 可用性绿点：只要 Cursor 有 :443 已连接就够（不必在加速池内）
+            if key not in self._last_keys and self._on_cursor_peer is not None:
+                try:
+                    self._on_cursor_peer()
+                except Exception:  # noqa: BLE001
+                    pass
+            # 按 IP 汇总仍只记池内地址，避免分析/更新等杂连接刷屏
+            if known and ip not in known:
+                continue
             if key in self._last_keys:
                 continue
             self.store.record_peer(
@@ -87,6 +98,12 @@ class PeerWatcher:
                 process=p["process"],
                 raw=p["raw"],
             )
+        # 连接已在上一轮记过 key 时，周期性仍补一记绿（证明还在用）
+        if saw_cursor and self._on_cursor_peer is not None:
+            try:
+                self._on_cursor_peer()
+            except Exception:  # noqa: BLE001
+                pass
         self._last_keys = current
 
     def loop(self) -> None:

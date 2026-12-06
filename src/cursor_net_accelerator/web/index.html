@@ -393,6 +393,12 @@
   <div class="row" id="meta"></div>
 
   <section>
+    <h2>Cursor 可用性</h2>
+    <p class="note" id="cursor-avail-note">红=传输失败日志；绿=本机见到 Cursor 在用（DNS/连接）且该秒无失败。Cursor 日志本身不记成功。</p>
+    <div id="cursor-avail"></div>
+  </section>
+
+  <section>
     <h2>健康状态概览</h2>
     <div id="health"></div>
     <div class="legend">
@@ -588,6 +594,7 @@ async function loadOnce() {
   }
   document.getElementById('meta').innerHTML = metaPills.join('');
 
+  renderCursorAvail(data.cursor_availability || {});
   renderHealth(data.health || {});
 
   const pool = data.pool || {};
@@ -704,10 +711,15 @@ async function loadOnce() {
       : '<tr><td colspan="6" class="muted">暂无；跑几轮探测后，DNS 曾出现过的 IP 会留在这里继续测</td></tr>';
   }
 
-  const fails = (data.cursor_failures && data.cursor_failures.events) || [];
+  const failMeta = data.cursor_failures || {};
+  const fails = failMeta.events || [];
+  const failHours = failMeta.hours != null ? failMeta.hours : 24;
+  const failRootOk = !!(failMeta.logs_root && (failMeta.files_scanned || 0) > 0);
   document.getElementById('fails').innerHTML = fails.length
     ? fails.slice(0, 30).map(f => `<div class="ev"><span class="k">${esc(fmtLocal(f.ts))}</span> ${esc(f.transport_failure_kind || f.error_name || 'fail')} <span class="muted">${esc(f.transport_mode || '')} ${esc(f.connect_code || '')}</span></div>`).join('')
-    : '<p class="muted">最近窗口内未读到传输失败（或日志目录不可用）</p>';
+    : (failRootOk
+      ? `<p class="muted">近 ${esc(String(failHours))} 小时内未读到传输失败</p>`
+      : '<p class="muted">未读到 Cursor 日志目录（或目录为空）</p>');
 
   const events = obs.events || [];
   document.getElementById('events').innerHTML = events.length
@@ -733,6 +745,35 @@ async function loadOnce() {
         return `<div class="ev"><span class="k">${esc(e.kind)}</span> <span class="muted">${esc(fmtLocal(e.ts))}</span> ${detail}</div>`;
       }).join('')
     : '<p class="muted">暂无事件</p>';
+}
+
+function renderCursorAvail(avail) {
+  const el = document.getElementById('cursor-avail');
+  if (!el) return;
+  const note = document.getElementById('cursor-avail-note');
+  if (note && avail.note) note.textContent = avail.note;
+  const segs = avail.slot_segments || [];
+  if (!segs.length) {
+    el.innerHTML = `<p class="muted">${esc(avail.note || '暂无采样')}</p>`;
+    return;
+  }
+  const range = { from: avail.from, to: avail.to };
+  const meta = [];
+  if (avail.hours != null) meta.push(`近 ${avail.hours}h`);
+  if (avail.ok_count != null) meta.push(`绿 ${avail.ok_count}`);
+  if (avail.bad_count != null) meta.push(`红 ${avail.bad_count}`);
+  if (avail.hold_seconds != null) meta.push(`向前覆盖 ${Math.round(avail.hold_seconds)}s`);
+  el.innerHTML = `<div class="health-block" data-from="${esc(avail.from || '')}" data-to="${esc(avail.to || '')}">
+    <div class="health-strips">
+      <div class="scrub-overlay" aria-hidden="true">
+        <div class="scrub-line"></div>
+        <div class="scrub-time"></div>
+      </div>
+      ${stripRow('Cursor App', segs, range)}
+      ${renderTimeAxis(avail.from, avail.to)}
+    </div>
+    ${meta.length ? `<p class="muted" style="margin:6px 0 0">${esc(meta.join(' · '))}</p>` : ''}
+  </div>`;
 }
 
 function renderHealth(health) {

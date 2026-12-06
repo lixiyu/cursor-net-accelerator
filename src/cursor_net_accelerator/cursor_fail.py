@@ -222,12 +222,15 @@ class CursorFailWatcher:
         *,
         interval: float,
         stop_event,
-        hours: float = 6.0,
+        hours: float = 24.0,
+        on_scan: Any | None = None,
     ) -> None:
         self.store = store
         self.interval = interval
         self._stop = stop_event
-        self.hours = hours
+        # 默认 24h：隔夜失败仍应在状态页可见（此前 6h 一过就空）
+        self.hours = max(1.0, float(hours))
+        self._on_scan = on_scan
         self._seen: set[str] = set()
         self._lock = threading.Lock()
         self.last_scan: dict[str, Any] | None = None
@@ -245,6 +248,11 @@ class CursorFailWatcher:
             # bound memory
             if len(self._seen) > 2000:
                 self._seen = set(list(self._seen)[-1000:])
+        if callable(self._on_scan):
+            try:
+                self._on_scan(result)
+            except Exception:  # noqa: BLE001
+                pass
         return result
 
     def loop(self) -> None:

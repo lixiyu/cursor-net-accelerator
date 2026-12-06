@@ -11,6 +11,7 @@ from typing import Any
 
 from .config import Settings
 from .connect_proxy import ConnectProxy
+from .cursor_avail import CursorAvailHistory
 from .cursor_fail import CursorFailWatcher
 from .dns_server import DnsService
 from .health import HealthHistory
@@ -36,6 +37,10 @@ class AcceleratorService:
         self.store = EventStore()
         self.health = HealthHistory(
             retention_hours=settings.health_retention_hours,
+            hold_seconds=settings.health_hold_seconds,
+        )
+        self.cursor_avail = CursorAvailHistory(
+            retention_hours=max(24.0, float(settings.health_retention_hours)),
             hold_seconds=settings.health_hold_seconds,
         )
         self._mode_lock = threading.Lock()
@@ -80,6 +85,11 @@ class AcceleratorService:
             self.store,
             interval=settings.fail_interval,
             stop_event=self._stop,
+            # 与健康条保留窗口至少对齐，且不少于 24h，避免隔夜失败「突然没了」
+            hours=max(24.0, float(settings.health_retention_hours)),
+            on_scan=lambda result: self.cursor_avail.sync_failures(
+                result.get("events") or []
+            ),
         )
         self.peer_watcher = PeerWatcher(
             self.store,
@@ -87,7 +97,12 @@ class AcceleratorService:
             known_ips=self._known_ips,
             ip_to_host=self._ip_to_host,
             stop_event=self._stop,
+            on_cursor_peer=self._on_cursor_peer_ok,
         )
+
+    def _on_cursor_peer_ok(self) -> None:
+        self.cursor_avail.add_ok()
+        self.note_activity("peer")
 
     def _on_dns_answer(
         self,
@@ -100,6 +115,7 @@ class AcceleratorService:
         # 白名单域名被问到 → 视为在用
         if host.lower() in {h.lower() for h in self.settings.hosts}:
             self.note_activity("dns")
+            self.cursor_avail.add_ok()
 
     def note_activity(self, source: str = "") -> None:
         with self._activity_lock:
@@ -311,6 +327,11 @@ class AcceleratorService:
                 probe_interval=self.settings.probe_busy_interval,
             ),
             "cursor_failures": self.fail_watcher.last_scan,
+            "cursor_availability": self.cursor_avail.timelines(
+                hours=max(24.0, float(self.settings.health_retention_hours)),
+                hold_seconds=self.settings.health_hold_seconds,
+                failure_events=(self.fail_watcher.last_scan or {}).get("events") or [],
+            ),
         }
 
     def start(self) -> None:
