@@ -1,4 +1,4 @@
-"""备选 IP：DNS 下掉后仍保留探测；过期淘汰；选路仍只用 DNS 当前。"""
+"""备选 IP：DNS 下掉后仍保留探测；过期淘汰；健康备选参与选路。"""
 
 from __future__ import annotations
 
@@ -23,7 +23,8 @@ class CandidatePoolTests(unittest.TestCase):
         pool.update("api2.cursor.sh", ["1.1.1.1", "2.2.2.2"], [_r("1.1.1.1", True), _r("2.2.2.2", True)])
         pool.update("api2.cursor.sh", ["1.1.1.1"], [_r("1.1.1.1", True), _r("2.2.2.2", True)])
         self.assertEqual(pool.candidate_ips("api2.cursor.sh"), ["2.2.2.2"])
-        self.assertEqual(pool.healthy_ips("api2.cursor.sh"), ["1.1.1.1"])
+        # 延迟相同：DNS 当前在前，健康备选也进入选路
+        self.assertEqual(pool.healthy_ips("api2.cursor.sh"), ["1.1.1.1", "2.2.2.2"])
         snap = pool.snapshot()["api2.cursor.sh"]
         roles = {e["ip"]: e["role"] for e in snap["entries"]}
         self.assertEqual(roles["1.1.1.1"], "dns")
@@ -50,8 +51,16 @@ class CandidatePoolTests(unittest.TestCase):
         pool.update("api2.cursor.sh", ["1.1.1.1", "8.8.8.8"], [_r("1.1.1.1", True), _r("8.8.8.8", True)])
         pool.update("api2.cursor.sh", ["1.1.1.1"], [_r("1.1.1.1", True), _r("8.8.8.8", True)])
         time.sleep(0.6)
-        pool.update("api2.cursor.sh", ["1.1.1.1"], [_r("1.1.1.1", True), _r("8.8.8.8", True)])
+        pool.update(
+            "api2.cursor.sh",
+            ["1.1.1.1"],
+            [_r("1.1.1.1", True, 40), _r("8.8.8.8", True, 5)],
+        )
         self.assertEqual(pool.candidate_ips("api2.cursor.sh"), ["8.8.8.8"])
+        self.assertEqual(pool.healthy_ips("api2.cursor.sh"), ["8.8.8.8", "1.1.1.1"])
+        # 绿色更长的排前面，即使延迟更高
+        pool.set_ok_weights("api2.cursor.sh", {"1.1.1.1": 5000.0, "8.8.8.8": 30.0})
+        self.assertEqual(pool.healthy_ips("api2.cursor.sh"), ["1.1.1.1", "8.8.8.8"])
 
     def test_dns_flip_known_ips_keeps_old_resolved(self) -> None:
         """DNS A→B 后，探测合并集仍须含旧 A（update 前 known_ips）。"""

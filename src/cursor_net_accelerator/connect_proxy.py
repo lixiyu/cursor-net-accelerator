@@ -8,10 +8,13 @@ import time
 from typing import Callable
 
 from .pool import IpPool
+from .relay import DialPlan
+from .socks import socks5_connect
 
 log = logging.getLogger(__name__)
 
 ConnectHook = Callable[[str], None]
+DialPlanGetter = Callable[[], DialPlan]
 
 
 class ConnectProxy:
@@ -31,6 +34,7 @@ class ConnectProxy:
         he_parallel: int,
         he_timeout: float,
         on_connect: ConnectHook | None = None,
+        get_dial_plan: DialPlanGetter | None = None,
     ) -> None:
         self.pool = pool
         self.hosts = {h.lower() for h in hosts}
@@ -39,6 +43,7 @@ class ConnectProxy:
         self.he_parallel = max(1, he_parallel)
         self.he_timeout = he_timeout
         self.on_connect = on_connect
+        self.get_dial_plan = get_dial_plan
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -137,9 +142,16 @@ class ConnectProxy:
             else:
                 host, port = target, 443
             host_l = host.lower()
+            # 白名单才走选路/中转。Cursor 若把全部请求指到这个代理，
+            # 其它域名必须原样直连，否则那些请求会被拒绝。
             if host_l not in self.hosts:
-                client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
-                client.close()
+                upstream = _direct_connect(host, port, timeout=10)
+                if upstream is None:
+                    client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                    client.close()
+                    return
+                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                _relay(client, upstream)
                 return
             if port != 443:
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
@@ -152,7 +164,7 @@ class ConnectProxy:
                 except Exception:  # noqa: BLE001
                     pass
 
-            upstream = self._dial_he(host_l)
+            upstream = self._dial(host_l)
             if upstream is None:
                 client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                 client.close()
@@ -166,6 +178,109 @@ class ConnectProxy:
                 client.close()
             except OSError:
                 pass
+
+    def _dial(self, hostname: str) -> socket.socket | None:
+        plan = DialPlan()
+        if self.get_dial_plan is not None:
+            try:
+                plan = self.get_dial_plan()
+            except Exception:  # noqa: BLE001
+                plan = DialPlan()
+        if plan.via == "socks_first":
+            sock = self._dial_socks(hostname, plan)
+            if sock is not None:
+                return sock
+            log.warning("SOCKS %s 失败，改直连", hostname)
+            return self._dial_he(hostname)
+        if plan.via == "direct_first":
+            sock = self._dial_he(hostname)
+            if sock is not None:
+                return sock
+            return self._dial_socks(hostname, plan)
+        return self._dial_he(hostname)
+
+    def _dial_socks(self, hostname: str, plan: DialPlan) -> socket.socket | None:
+        timeout = max(self.he_timeout, 8.0)
+        try:
+            if plan.dial_by == "ip":
+                sock = self._dial_socks_ips(hostname, plan, timeout)
+            else:
+                sock = socks5_connect(
+                    plan.socks_host,
+                    plan.socks_port,
+                    hostname,
+                    443,
+                    timeout=timeout,
+                )
+                log.info(
+                    "SOCKS %s via %s:%s (hostname)",
+                    hostname,
+                    plan.socks_host,
+                    plan.socks_port,
+                )
+            return sock
+        except OSError as exc:
+            log.warning("SOCKS %s 失败: %s", hostname, exc)
+            return None
+
+    def _dial_socks_ips(
+        self,
+        hostname: str,
+        plan: DialPlan,
+        timeout: float,
+    ) -> socket.socket | None:
+        ips = self.pool.healthy_ips(hostname)
+        if not ips:
+            snap = self.pool.snapshot().get(hostname) or {}
+            ips = list(snap.get("resolved") or [])
+        if not ips:
+            return socks5_connect(
+                plan.socks_host, plan.socks_port, hostname, 443, timeout=timeout
+            )
+        candidates = ips[: self.he_parallel]
+        winner: socket.socket | None = None
+        winner_ip: str | None = None
+        lock = threading.Lock()
+        done = threading.Event()
+
+        def try_one(ip: str) -> None:
+            nonlocal winner, winner_ip
+            if done.is_set():
+                return
+            try:
+                s = socks5_connect(
+                    plan.socks_host, plan.socks_port, ip, 443, timeout=timeout
+                )
+            except OSError:
+                return
+            with lock:
+                if winner is None and not done.is_set():
+                    winner = s
+                    winner_ip = ip
+                    done.set()
+                else:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+
+        threads = [
+            threading.Thread(target=try_one, args=(ip,), daemon=True) for ip in candidates
+        ]
+        for t in threads:
+            t.start()
+        done.wait(timeout=timeout + 0.5)
+        for t in threads:
+            t.join(timeout=0.1)
+        if winner is not None:
+            log.info(
+                "SOCKS %s → %s via %s:%s",
+                hostname,
+                winner_ip,
+                plan.socks_host,
+                plan.socks_port,
+            )
+        return winner
 
     def _dial_he(self, hostname: str) -> socket.socket | None:
         ips = self.pool.healthy_ips(hostname)
@@ -220,6 +335,14 @@ class ConnectProxy:
         else:
             log.warning("HE %s failed candidates=%s", hostname, candidates)
         return winner
+
+
+def _direct_connect(host: str, port: int, timeout: float) -> socket.socket | None:
+    try:
+        return socket.create_connection((host, int(port)), timeout=timeout)
+    except OSError as exc:
+        log.debug("direct %s:%s failed: %s", host, port, exc)
+        return None
 
 
 def _recv_headers(sock: socket.socket, limit: int = 65536) -> bytes:

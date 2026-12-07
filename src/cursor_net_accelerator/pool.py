@@ -30,8 +30,8 @@ class HostPool:
 class IpPool:
     """Thread-safe pool: DNS 当前解析 + 备选 IP（曾见过的继续探测）。
 
-    选路（healthy_ips / select_for_mode）目前仍只用「当前 DNS 解析到的」健康 IP；
-    备选只负责多探、多记，供监控与后续入选路。
+    选路（healthy_ips / select_for_mode）使用探测健康的 IP，
+    包含当前 DNS 解析集和仍健康的备选。延迟相同则 DNS 当前优先。
     """
 
     def __init__(
@@ -46,6 +46,8 @@ class IpPool:
         self._candidate_stale = max(1.0, float(candidate_stale_seconds))
         self._lock = threading.RLock()
         self._hosts: dict[str, HostPool] = {}
+        # hostname -> ip -> 健康图绿色色块总秒数
+        self._ok_weights: dict[str, dict[str, float]] = {}
 
     def known_ips(self, hostname: str) -> list[str]:
         """池里见过的全部 IP，供本轮与「新 DNS」合并探测。
@@ -124,18 +126,28 @@ class IpPool:
             hp = self._hosts.get(hostname)
             return list(hp.resolved) if hp else []
 
+    def set_ok_weights(self, hostname: str, weights: dict[str, float]) -> None:
+        """写入各 IP 的绿色时长（秒）。选路按这个从长到短排。"""
+        cleaned: dict[str, float] = {}
+        for ip, sec in (weights or {}).items():
+            try:
+                cleaned[str(ip)] = max(0.0, float(sec))
+            except (TypeError, ValueError):
+                continue
+        with self._lock:
+            self._ok_weights[hostname] = cleaned
+
     def healthy_ips(self, hostname: str) -> list[str]:
-        """选路用：仅当前 DNS 解析集里的健康 IP（备选暂不进入选路）。"""
+        """选路用：当前探测健康的 IP。绿色时长越长越靠前，其次才比延迟。"""
         now = time.monotonic()
         with self._lock:
             hp = self._hosts.get(hostname)
             if not hp:
                 return []
             resolved = set(hp.resolved)
+            weights = self._ok_weights.get(hostname) or {}
             usable: list[IpEntry] = []
             for e in hp.entries.values():
-                if e.ip not in resolved:
-                    continue
                 if not e.ok:
                     continue
                 if e.quarantine_until > now:
@@ -145,8 +157,10 @@ class IpPool:
                 usable.append(e)
             usable.sort(
                 key=lambda e: (
+                    -weights.get(e.ip, 0.0),
                     e.connect_ms is None,
                     e.connect_ms if e.connect_ms is not None else 1e9,
+                    e.ip not in resolved,
                 )
             )
             return [e.ip for e in usable]

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from dnslib import DNSHeader, DNSQuestion, DNSRecord, QTYPE
 
 from .config import Settings
+from .socks import socks5_connect
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,29 @@ def _optional_tls(raw: socket.socket, sni: str, timeout: float) -> str | None:
         except OSError:
             pass
         return f"tls:{type(exc).__name__}: {exc}"
+
+
+def probe_via_socks(
+    socks_port: int,
+    hostname: str,
+    *,
+    timeout: float = 8.0,
+) -> tuple[bool, float | None, str | None]:
+    """经本地 SOCKS 做一次 TLS 握手。TCP 通即算隧道可用，TLS 失败记在 error 里。"""
+    t0 = time.perf_counter()
+    try:
+        raw = socks5_connect(
+            "127.0.0.1",
+            int(socks_port),
+            hostname,
+            443,
+            timeout=timeout,
+        )
+        connect_ms = (time.perf_counter() - t0) * 1000
+        tls_err = _optional_tls(raw, hostname, timeout)
+        return True, connect_ms, tls_err
+    except Exception as exc:  # noqa: BLE001
+        return False, None, f"{type(exc).__name__}: {exc}"
 
 
 def probe_host(

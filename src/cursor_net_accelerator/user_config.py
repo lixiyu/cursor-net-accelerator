@@ -7,6 +7,12 @@ from pathlib import Path
 from typing import Any
 
 from .paths import config_path, state_dir
+from .relay import (
+    normalize_dial,
+    normalize_local_port,
+    normalize_mode,
+    normalize_ssh_host,
+)
 
 log = logging.getLogger(__name__)
 
@@ -18,6 +24,11 @@ DEFAULTS: dict[str, Any] = {
     "probe_idle_interval_seconds": 900.0,
     "probe_idle_after_seconds": 900.0,
     "probe_min_gap_seconds": 3.0,
+    # off=直连；always=先走中转；fallback=直连失败再走中转
+    "relay_mode": "off",
+    "relay_ssh_host": "",
+    "relay_local_port": 18766,
+    "relay_dial": "hostname",
 }
 
 
@@ -55,6 +66,21 @@ def load() -> dict[str, Any]:
             out[k] = float(out[k])
         except (TypeError, ValueError):
             out[k] = DEFAULTS[k]
+    try:
+        out["relay_mode"] = normalize_mode(str(out.get("relay_mode") or "off"))
+    except ValueError:
+        out["relay_mode"] = "off"
+    try:
+        out["relay_dial"] = normalize_dial(str(out.get("relay_dial") or "hostname"))
+    except ValueError:
+        out["relay_dial"] = "hostname"
+    try:
+        out["relay_ssh_host"] = normalize_ssh_host(str(out.get("relay_ssh_host") or ""))
+    except ValueError:
+        out["relay_ssh_host"] = ""
+    out["relay_local_port"] = normalize_local_port(out.get("relay_local_port"), 18766)
+    if out["relay_mode"] != "off" and not out["relay_ssh_host"]:
+        out["relay_mode"] = "off"
     return out
 
 
@@ -102,6 +128,11 @@ def _to_toml(data: dict[str, Any]) -> str:
         f"probe_idle_interval_seconds = {float(data['probe_idle_interval_seconds'])}",
         f"probe_idle_after_seconds = {float(data['probe_idle_after_seconds'])}",
         f"probe_min_gap_seconds = {float(data['probe_min_gap_seconds'])}",
+        "",
+        f'relay_mode = "{_esc(str(data.get("relay_mode") or "off"))}"',
+        f'relay_ssh_host = "{_esc(str(data.get("relay_ssh_host") or ""))}"',
+        f"relay_local_port = {int(data.get('relay_local_port') or 18766)}",
+        f'relay_dial = "{_esc(str(data.get("relay_dial") or "hostname"))}"',
         "",
     ]
     return "\n".join(lines)

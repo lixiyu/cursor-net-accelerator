@@ -4,6 +4,7 @@ import os
 from dataclasses import dataclass, replace
 
 from . import user_config
+from .relay import normalize_dial, normalize_local_port, normalize_mode, normalize_ssh_host
 
 
 def _csv(name: str, default: str) -> tuple[str, ...]:
@@ -67,6 +68,10 @@ class Settings:
     probe_idle_interval: float
     probe_idle_after: float
     probe_min_gap: float
+    relay_mode: str  # off | always | fallback
+    relay_ssh_host: str
+    relay_local_port: int
+    relay_dial: str  # hostname | ip
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -93,6 +98,35 @@ class Settings:
         env_t = os.environ.get("CURSOR_NET_ACCEL_TRANSPORT", "").strip().lower()
         if env_t in ("dns", "proxy"):
             transport = env_t
+
+        relay_mode = str(uc.get("relay_mode") or "off")
+        env_mode = os.environ.get("CURSOR_NET_ACCEL_RELAY_MODE", "").strip().lower()
+        if env_mode:
+            try:
+                relay_mode = normalize_mode(env_mode)
+            except ValueError:
+                relay_mode = "off"
+        relay_host = str(uc.get("relay_ssh_host") or "")
+        env_host = os.environ.get("CURSOR_NET_ACCEL_RELAY_SSH_HOST")
+        if env_host is not None:
+            relay_host = env_host
+        try:
+            relay_host = normalize_ssh_host(relay_host)
+        except ValueError:
+            relay_host = ""
+        relay_port = normalize_local_port(
+            os.environ.get("CURSOR_NET_ACCEL_RELAY_PORT", uc.get("relay_local_port")),
+            18766,
+        )
+        relay_dial = str(uc.get("relay_dial") or "hostname")
+        env_dial = os.environ.get("CURSOR_NET_ACCEL_RELAY_DIAL", "").strip().lower()
+        if env_dial:
+            try:
+                relay_dial = normalize_dial(env_dial)
+            except ValueError:
+                relay_dial = "hostname"
+        if relay_mode != "off" and not relay_host:
+            relay_mode = "off"
 
         health_h = _float("CURSOR_NET_ACCEL_HEALTH_RETENTION_HOURS", 6.0)
         # 健康条：每次探测向前覆盖时长（默认 5 分钟）
@@ -134,6 +168,10 @@ class Settings:
             probe_idle_interval=idle,
             probe_idle_after=idle_after,
             probe_min_gap=min_gap,
+            relay_mode=relay_mode,
+            relay_ssh_host=relay_host,
+            relay_local_port=relay_port,
+            relay_dial=relay_dial,
         )
 
     def with_transport(self, transport: str) -> Settings:

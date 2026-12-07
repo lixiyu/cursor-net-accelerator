@@ -110,6 +110,23 @@ def hold_segments(
     ]
 
 
+def ok_segment_seconds(segments: list[dict[str, Any]]) -> float:
+    """绿色色块总时长（秒）。空白和红色不计入，算法与健康图同一套 hold 段。"""
+    total = 0.0
+    for seg in segments or []:
+        if seg.get("state") != "ok":
+            continue
+        try:
+            start = datetime.fromisoformat(str(seg["start"]).replace("Z", "+00:00"))
+            end = datetime.fromisoformat(str(seg["end"]).replace("Z", "+00:00"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        span = (end - start).total_seconds()
+        if span > 0:
+            total += span
+    return total
+
+
 class HealthHistory:
     """Probe rounds for health strips; memory + optional disk under data/."""
 

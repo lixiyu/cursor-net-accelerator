@@ -122,6 +122,34 @@ def create_app(service: AcceleratorService) -> FastAPI:
             }
         )
 
+    @app.post("/api/relay")
+    async def api_relay(request: Request) -> JSONResponse:
+        ctype = (request.headers.get("content-type") or "").lower()
+        if "application/json" in ctype:
+            body = await request.json()
+            body = body if isinstance(body, dict) else {}
+            mode = body.get("mode")
+            ssh_host = body.get("ssh_host")
+            dial = body.get("dial")
+        else:
+            form = await request.form()
+            mode = form.get("mode")
+            ssh_host = form.get("ssh_host")
+            dial = form.get("dial")
+        try:
+            applied = service.set_relay(
+                mode=None if mode is None else str(mode),
+                ssh_host=None if ssh_host is None else str(ssh_host),
+                dial=None if dial is None else str(dial),
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "relay": applied})
+
+    @app.post("/api/relay-test")
+    def api_relay_test() -> JSONResponse:
+        return JSONResponse(service.test_relay())
+
     @app.get("/api/pac")
     def api_pac() -> Response:
         from .connect_proxy import generate_pac

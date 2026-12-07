@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from cursor_net_accelerator.health import hold_segments
+from cursor_net_accelerator.health import hold_segments, ok_segment_seconds
 
 
 class HoldSegmentsTests(unittest.TestCase):
@@ -45,6 +45,8 @@ class HoldSegmentsTests(unittest.TestCase):
             return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
 
         self.assertAlmostEqual(epoch(segs[1]["start"]) - epoch(segs[0]["end"]), 600.0, delta=1.0)
+        # 绿色权重只算绿块长度，红块和中间空白都不算
+        self.assertAlmostEqual(ok_segment_seconds(segs), 600.0, delta=1.0)
 
 
 if __name__ == "__main__":

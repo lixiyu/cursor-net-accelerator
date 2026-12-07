@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from typing import Any
 
 from .config import Settings
@@ -14,12 +15,14 @@ from .connect_proxy import ConnectProxy
 from .cursor_avail import CursorAvailHistory
 from .cursor_fail import CursorFailWatcher
 from .dns_server import DnsService
-from .health import HealthHistory
+from .health import HealthHistory, ok_segment_seconds
 from .observe import EventStore
-from .paths import config_path
+from .paths import config_path, data_dir
+from .relay import choose_dial_plan, normalize_dial, normalize_mode, normalize_ssh_host
+from .ssh_tunnel import RelaySupervisor
 from .peer_watch import PeerWatcher
 from .pool import IpPool
-from .probe import probe_host
+from .probe import probe_host, probe_via_socks
 from .probe_schedule import interval_for_age, tiers_public
 from .resolver_macos import activate as resolver_activate
 from .resolver_macos import neutralize as resolver_neutralize
@@ -65,6 +68,19 @@ class AcceleratorService:
             on_answer=self._on_dns_answer,
             resolver_domain=settings.resolver_domain,
         )
+        self._stop = threading.Event()
+        self.relay = RelaySupervisor(
+            stop_event=self._stop,
+            log_path=data_dir() / "relay-ssh.log",
+            probe=self._probe_relay,
+            on_change=self._on_relay_change,
+        )
+        self.relay.configure(
+            mode=settings.relay_mode,
+            ssh_host=settings.relay_ssh_host,
+            local_port=settings.relay_local_port,
+            dial=settings.relay_dial,
+        )
         self.proxy: ConnectProxy | None = None
         if settings.proxy_enabled:
             self.proxy = ConnectProxy(
@@ -75,8 +91,8 @@ class AcceleratorService:
                 he_parallel=settings.he_parallel,
                 he_timeout=settings.he_timeout,
                 on_connect=lambda _host: self.note_activity("proxy"),
+                get_dial_plan=self._dial_plan,
             )
-        self._stop = threading.Event()
         self._probe_thread: threading.Thread | None = None
         self._peer_thread: threading.Thread | None = None
         self._fail_thread: threading.Thread | None = None
@@ -99,6 +115,92 @@ class AcceleratorService:
             stop_event=self._stop,
             on_cursor_peer=self._on_cursor_peer_ok,
         )
+
+    def _dial_plan(self):
+        return choose_dial_plan(
+            mode=self.settings.relay_mode,
+            tunnel_up=self.relay.tunnel_up(),
+            dial=self.settings.relay_dial,
+            local_port=self.settings.relay_local_port,
+        )
+
+    def _probe_relay(self, local_port: int):
+        host = self.settings.hosts[0] if self.settings.hosts else ""
+        if not host:
+            return False, None, "没有白名单域名"
+        return probe_via_socks(local_port, host)
+
+    def _on_relay_change(self, info: dict) -> None:
+        self.store.emit(
+            "relay",
+            mode=info.get("mode") or "",
+            ssh_host=info.get("ssh_host") or "",
+            healthy=bool(info.get("healthy")),
+            error=info.get("error") or "",
+            note=info.get("note") or "",
+        )
+
+    def set_relay(
+        self,
+        *,
+        mode: str | None = None,
+        ssh_host: str | None = None,
+        dial: str | None = None,
+    ) -> dict[str, Any]:
+        new_mode = self.settings.relay_mode if mode is None else normalize_mode(mode)
+        new_host = (
+            self.settings.relay_ssh_host
+            if ssh_host is None
+            else normalize_ssh_host(ssh_host)
+        )
+        new_dial = self.settings.relay_dial if dial is None else normalize_dial(dial)
+        if new_mode != "off" and not new_host:
+            raise ValueError("先填写中转机名称")
+        from . import user_config
+
+        user_config.update(
+            relay_mode=new_mode,
+            relay_ssh_host=new_host,
+            relay_dial=new_dial,
+        )
+        self.settings = replace(
+            self.settings,
+            relay_mode=new_mode,
+            relay_ssh_host=new_host,
+            relay_dial=new_dial,
+        )
+        self.relay.configure(
+            mode=new_mode,
+            ssh_host=new_host,
+            local_port=self.settings.relay_local_port,
+            dial=new_dial,
+        )
+        self.store.emit(
+            "relay",
+            mode=new_mode,
+            ssh_host=new_host,
+            dial=new_dial,
+            note={
+                "off": "出口改为直连",
+                "always": "出口改为始终中转",
+                "fallback": "出口改为直连失败再中转",
+            }[new_mode],
+        )
+        return self.relay.status()
+
+    def test_relay(self) -> dict[str, Any]:
+        if not self.relay.tunnel_up():
+            return {"ok": False, "error": "中转还没就绪"}
+        host = self.settings.hosts[0] if self.settings.hosts else ""
+        if not host:
+            return {"ok": False, "error": "没有白名单域名"}
+        ok, ms, err = probe_via_socks(self.settings.relay_local_port, host)
+        return {
+            "ok": bool(ok),
+            "hostname": host,
+            "connect_ms": None if ms is None else round(ms, 1),
+            "error": err,
+        }
 
     def _on_cursor_peer_ok(self) -> None:
         self.cursor_avail.add_ok()
@@ -256,6 +358,22 @@ class AcceleratorService:
                     log.error("probe %s failed: %s", host, exc)
                     self.store.emit("probe_error", hostname=host, error=str(exc))
             self._last_probe_at = time.monotonic()
+            self._apply_ok_weights()
+
+    def _apply_ok_weights(self) -> None:
+        """用健康图上的绿色色块长度，给每个 IP 排选路顺序。"""
+        try:
+            timelines = self.health.timelines()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("ok weights skipped: %s", exc)
+            return
+        for host, block in (timelines.get("hosts") or {}).items():
+            weights = {
+                row["ip"]: ok_segment_seconds(row.get("slot_segments") or [])
+                for row in (block.get("ips") or [])
+                if row.get("ip")
+            }
+            self.pool.set_ok_weights(host, weights)
 
     def status_payload(self) -> dict[str, Any]:
         mode = self.get_routing_mode()
@@ -289,6 +407,7 @@ class AcceleratorService:
                     "pac_url": "/api/pac" if self.proxy is not None else None,
                 },
             },
+            "relay": self.relay.status(),
             "probe_schedule": {
                 "tier": tier_name,
                 "tier_label": tier_label,
@@ -345,6 +464,7 @@ class AcceleratorService:
             log.debug("resolver file not user-writable; 保持现状")
         if self.proxy is not None:
             self.proxy.start()
+        self.relay.start()
         if self.settings.web_enabled:
             self._start_web()
         self._probe_thread = threading.Thread(
@@ -441,6 +561,7 @@ class AcceleratorService:
             self._release_pid_file()
         self._stop.set()
         self._activity_event.set()
+        self.relay.stop()
         if self._web_server is not None:
             self._web_server.should_exit = True
         for th in (self._probe_thread, self._peer_thread, self._fail_thread):
