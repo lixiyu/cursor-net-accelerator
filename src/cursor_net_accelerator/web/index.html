@@ -253,11 +253,12 @@
     #relay-host {
       font: inherit;
       font-size: max(1rem, 1em);
-      min-height: 48px;
+      line-height: 1.4;
+      min-block-size: 6.5rem;
       padding: 0.5rem 0.75rem;
       border: 1.5px solid #767676;
       border-radius: 10px;
-      width: min(100%, 320px);
+      width: min(100%, 28rem);
       box-sizing: border-box;
       background: #fff;
       color: var(--ink);
@@ -282,6 +283,56 @@
     #relay-form button[type="submit"] {
       margin-top: 8px;
       min-height: 48px;
+    }
+    .relay-board h2 .h2-note { font-weight: 500; }
+    .relay-board .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      container-type: inline-size;
+    }
+    .relay-board table {
+      --label-1: "域名";
+      --label-2: "IP";
+      --label-3: "经该中转";
+      border-collapse: separate;
+      border-spacing: 0;
+    }
+    .relay-board thead {
+      position: sticky;
+      inset-block-start: 0;
+      background: var(--card);
+    }
+    .visually-hidden {
+      position: absolute;
+      clip-path: inset(50%);
+      overflow: hidden;
+      width: 1px;
+      height: 1px;
+      margin: -1px;
+      padding: 0;
+      border: 0;
+      white-space: nowrap;
+    }
+    @container (width < 600px) {
+      .relay-board table,
+      .relay-board thead,
+      .relay-board tbody,
+      .relay-board tr,
+      .relay-board th,
+      .relay-board td {
+        display: block;
+      }
+      .relay-board thead { display: none; }
+      .relay-board tr {
+        margin-block-end: 1rem;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 0.25rem 0.5rem;
+      }
+      .relay-board td:nth-child(1)::before { content: var(--label-1) ": "; font-weight: 600; }
+      .relay-board td:nth-child(2)::before { content: var(--label-2) ": "; font-weight: 600; }
+      .relay-board td:nth-child(3)::before { content: var(--label-3) ": "; font-weight: 600; }
+      .relay-board td.relay-empty::before { content: none; }
     }
     main { max-width: 1100px; margin: 0 auto; padding: 28px 20px 64px; }
     h1 { font-size: 1.6rem; margin: 0 0 4px; letter-spacing: -0.02em; }
@@ -546,16 +597,18 @@
       <input type="hidden" name="mode" id="relay-mode-field" value="off">
       <input type="hidden" name="dial" id="relay-dial-field" value="hostname">
       <label for="relay-host">中转机</label>
-      <span id="relay-host-hint" class="note">SSH 配置里的 Host 名称。</span>
-      <input id="relay-host" name="ssh_host" type="text" autocomplete="off"
-             autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done"
-             maxlength="128" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
-             aria-describedby="relay-host-hint" aria-invalid="false" data-error="relay-host-error">
-      <p id="relay-host-error" class="relay-error">中转机名称只能是字母、数字、点、下划线和连字符。</p>
+      <span id="relay-host-hint" class="note">每行一个 SSH 配置里的 Host。前面的优先，后面的作备用。</span>
+      <textarea id="relay-host" name="ssh_hosts" rows="4" autocomplete="off"
+                autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done"
+                maxlength="1200"
+                aria-describedby="relay-host-hint" aria-invalid="false"></textarea>
+      <p id="relay-host-error" class="relay-error" role="alert">中转机名称只能是字母、数字、点、下划线和连字符。</p>
       <button type="submit">保存中转机</button>
     </form>
     <p id="relay-status" class="note" role="status"></p>
   </section>
+
+  <div id="relay-boards"></div>
 
   <div class="row" id="meta"></div>
 
@@ -759,8 +812,9 @@ async function loadOnce() {
   }
   document.getElementById('meta').innerHTML = metaPills.join('');
 
-  renderRelay(data.relay || {}, data.paths || {});
-  renderHealth(data.health || {}, data.cursor_availability || {});
+  const chartRange = sharedChartRange(data.health || {}, data.relay_health || {});
+  renderRelay(data.relay || {}, data.paths || {}, data.relay_health || {}, data.health || {}, data.pool || {}, chartRange);
+  renderHealth(data.health || {}, data.cursor_availability || {}, chartRange);
 
   const pool = data.pool || {};
   const tbody = document.getElementById('by-ip');
@@ -914,7 +968,17 @@ async function loadOnce() {
     : '<p class="muted">暂无事件</p>';
 }
 
-function renderHealth(health, avail) {
+function sharedChartRange(health, history) {
+  const stamps = [health && health.from, history && history.from]
+    .map(s => new Date(s || '').getTime())
+    .filter(t => Number.isFinite(t));
+  const now = Date.now();
+  const fromMs = stamps.length ? Math.min(...stamps) : now - 6 * 3600 * 1000;
+  const from = new Date(Math.min(fromMs, now - 1000)).toISOString();
+  return { from, to: new Date(now).toISOString() };
+}
+
+function renderHealth(health, avail, range) {
   const el = document.getElementById('health');
   const allHosts = health.hosts || {};
   const picked = HEALTH_HOSTS.filter(h => allHosts[h]);
@@ -933,7 +997,7 @@ function renderHealth(health, avail) {
 
   el.innerHTML = keys.map(host => {
     const h = allHosts[host];
-    const range = { from: health.from, to: health.to };
+    range = range && range.from ? range : { from: health.from, to: health.to };
     const ipRows = (h.ips || []).map(ip => {
       const role = ip.role || (ip.in_dns === false ? 'candidate' : 'dns');
       const label = role === 'candidate'
@@ -944,7 +1008,7 @@ function renderHealth(health, avail) {
     const cursorRow = host === 'api2.cursor.sh' && avail && (avail.slot_segments || []).length
       ? stripRow('Cursor App', avail.slot_segments, range)
       : '';
-    return `<div class="health-block" data-from="${esc(health.from || '')}" data-to="${esc(health.to || '')}">
+    return `<div class="health-block" data-from="${esc(range.from || '')}" data-to="${esc(range.to || '')}">
       <h3 class="mono">${esc(host)}</h3>
       <div class="health-strips">
         <div class="scrub-overlay" aria-hidden="true">
@@ -955,7 +1019,7 @@ function renderHealth(health, avail) {
         ${stripRow('加速效果', h.accelerated && h.accelerated.slot_segments, range)}
         ${stripRow('服务可达性', h.service && h.service.slot_segments, range)}
         ${ipRows}
-        ${renderTimeAxis(health.from, health.to)}
+        ${renderTimeAxis(range.from, range.to)}
       </div>
     </div>`;
   }).join('');
@@ -1206,12 +1270,21 @@ function syncRelayHostAria() {
   );
 }
 
-function prepareRelayHostValidity() {
+function relayHostLines(value) {
+  return String(value || '').split(/[,;\n\r]+/).map(s => s.trim()).filter(Boolean);
+}
+
+function prepareRelayHostValidity(mode) {
   const input = relayHostEl();
   if (!input) return true;
-  const value = input.value.trim();
-  if (value && !RELAY_HOST_RE.test(value)) {
+  const lines = relayHostLines(input.value);
+  const bad = lines.find(h => !RELAY_HOST_RE.test(h));
+  if (lines.length > 8) {
+    input.setCustomValidity('中转机最多 8 台。');
+  } else if (bad) {
     input.setCustomValidity('中转机名称只能是字母、数字、点、下划线和连字符。');
+  } else if (mode && mode !== 'off' && lines.length === 0) {
+    input.setCustomValidity('先填写中转机名称。');
   } else {
     input.setCustomValidity('');
   }
@@ -1228,7 +1301,7 @@ function relayStatusText(relay, proxyListen) {
   return '正在连接中转机…';
 }
 
-function renderRelay(relay, paths) {
+function renderRelay(relay, paths, history, health, pool, range) {
   relay = relay || {};
   relayMode = relay.mode || 'off';
   const labels = { off: '直连', fallback: '直连失败再中转', always: '始终中转' };
@@ -1245,15 +1318,17 @@ function renderRelay(relay, paths) {
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     btn.onclick = () => {
       if (relayMode === m) return;
-      postRelay({ mode: m, ssh_host: (relayHostEl().value || '').trim(), dial: 'hostname' });
+      postRelay({ mode: m, ssh_hosts: (relayHostEl().value || '').trim(), dial: 'hostname' });
     };
   });
   const modeField = document.getElementById('relay-mode-field');
   if (modeField) modeField.value = relayMode;
   const input = relayHostEl();
   if (input && document.activeElement !== input && input.dataset.dirty !== '1') {
-    input.value = relay.ssh_host || '';
+    const hosts = Array.isArray(relay.ssh_hosts) ? relay.ssh_hosts : [];
+    input.value = hosts.length ? hosts.join('\n') : (relay.ssh_host || '');
   }
+  renderRelayBoards(relay, history, health, pool, range);
   const proxyListen = (paths.proxy && paths.proxy.listen) || '127.0.0.1:8788';
   const note = document.getElementById('relay-note');
   if (note) {
@@ -1265,13 +1340,102 @@ function renderRelay(relay, paths) {
   }
 }
 
+function relayIpRoles(health, pool) {
+  const map = {};
+  const hosts = (health && health.hosts) || {};
+  Object.keys(hosts).forEach(host => {
+    const roles = {};
+    (hosts[host].ips || []).forEach(ip => {
+      roles[ip.ip] = ip.role || (ip.in_dns === false ? 'candidate' : 'dns');
+    });
+    map[host] = roles;
+  });
+  Object.entries(pool || {}).forEach(([host, block]) => {
+    const roles = map[host] || {};
+    (block.resolved || []).forEach(ip => {
+      if (!roles[ip]) roles[ip] = 'dns';
+    });
+    (block.entries || []).forEach(entry => {
+      if (roles[entry.ip]) return;
+      roles[entry.ip] = entry.in_dns ? 'dns' : 'candidate';
+    });
+    map[host] = roles;
+  });
+  return map;
+}
+
+function renderRelayBoards(relay, history, health, pool, range) {
+  const root = document.getElementById('relay-boards');
+  if (!root) return;
+  history = history || {};
+  relay = relay || {};
+  const byRelay = history.relays || {};
+  const servers = relay.servers || [];
+  const serverByName = {};
+  const names = [];
+  const seen = {};
+  servers.forEach(srv => {
+    if (!srv.ssh_host || seen[srv.ssh_host]) return;
+    seen[srv.ssh_host] = 1;
+    serverByName[srv.ssh_host] = srv;
+    names.push(srv.ssh_host);
+  });
+  Object.keys(byRelay).forEach(name => {
+    if (seen[name]) return;
+    seen[name] = 1;
+    names.push(name);
+  });
+  const hasHistory = Object.keys(byRelay).length > 0;
+  if (!names.length || (relay.mode === 'off' && !hasHistory)) {
+    root.replaceChildren();
+    return;
+  }
+  const retain = history.retention_hours != null ? history.retention_hours : 6;
+  range = range && range.from ? range : { from: history.from, to: history.to };
+  const roles = relayIpRoles(health, pool);
+  const intro = '<p class="note">每台中转单独看近 ' + esc(retain)
+    + ' 小时。绿是通，红是不通，空白是这段还没探过。</p>';
+  root.innerHTML = intro + names.map((name, i) => {
+    const titleId = 'relay-board-title-' + i;
+    const srv = serverByName[name] || {};
+    const head = relay.mode === 'off' ? '当前未启用' : (srv.note || '等待隧道');
+    const listen = srv.listen ? ' · ' + esc(srv.listen) : '';
+    const hosts = (byRelay[name] && byRelay[name].hosts) || {};
+    const hostNames = HEALTH_HOSTS.filter(host => hosts[host]);
+    const charts = hostNames.length
+      ? hostNames.map(host => {
+          const ipRows = (hosts[host].ips || [])
+            .map(ip => {
+              const label = (roles[host] || {})[ip.ip] === 'candidate'
+                ? ip.ip + ' · 备选'
+                : ip.ip;
+              return stripRow(label, ip.slot_segments, range);
+            })
+            .join('');
+          return '<div class="health-block" data-from="' + esc(range.from || '')
+            + '" data-to="' + esc(range.to || '') + '">'
+            + '<h3 class="mono">' + esc(host) + '</h3>'
+            + '<div class="health-strips">'
+            + '<div class="scrub-overlay" aria-hidden="true"><div class="scrub-line"></div><div class="scrub-time"></div></div>'
+            + ipRows
+            + renderTimeAxis(range.from, range.to)
+            + '</div></div>';
+        }).join('')
+      : '<p class="muted">暂无探测历史，等下一轮经这台中转的探测。</p>';
+    return '<section class="relay-board"><h2 id="' + titleId + '">' + esc(name)
+      + ' <span class="h2-note">' + esc(head) + listen + '</span></h2>'
+      + charts + '</section>';
+  }).join('');
+  bindStripScrubbers();
+}
+
 async function postRelay(payload) {
   const input = relayHostEl();
   const st = document.getElementById('relay-status');
   const errEl = document.getElementById('relay-host-error');
   if (input) {
     input.classList.remove('server-invalid');
-    if (!prepareRelayHostValidity()) {
+    if (!prepareRelayHostValidity(payload && payload.mode)) {
       input.classList.add('server-invalid');
       if (errEl) {
         errEl.textContent = input.validationMessage
@@ -1349,12 +1513,7 @@ if (relayInput) {
     syncRelayHostAria();
   });
   relayInput.addEventListener('blur', () => {
-    const value = relayInput.value.trim();
-    relayInput.setCustomValidity(
-      value && !RELAY_HOST_RE.test(value)
-        ? '中转机名称只能是字母、数字、点、下划线和连字符。'
-        : '',
-    );
+    prepareRelayHostValidity(relayMode);
     syncRelayHostAria();
   });
   relayInput.addEventListener('invalid', (ev) => {
@@ -1368,7 +1527,7 @@ if (relayForm) {
     const modeField = document.getElementById('relay-mode-field');
     postRelay({
       mode: (modeField && modeField.value) || relayMode,
-      ssh_host: relayInput.value.trim(),
+      ssh_hosts: relayInput.value.trim(),
       dial: 'hostname',
     });
   });

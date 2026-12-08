@@ -8,11 +8,15 @@ import tempfile
 import threading
 import unittest
 
+from unittest.mock import patch
+
 from cursor_net_accelerator.connect_proxy import ConnectProxy
 from cursor_net_accelerator.pool import IpPool
 from cursor_net_accelerator.relay import (
+    DialPlan,
     choose_dial_plan,
     normalize_ssh_host,
+    normalize_ssh_hosts,
 )
 from cursor_net_accelerator.socks import _recv_exact, socks5_connect
 from cursor_net_accelerator.ssh_tunnel import build_ssh_command
@@ -36,12 +40,54 @@ class DialPlanTests(unittest.TestCase):
         )
         self.assertEqual(fallback.via, "direct_first")
         self.assertEqual(fallback.dial_by, "ip")
+        self.assertEqual(always.ports(), (18766,))
+
+    def test_backup_order(self) -> None:
+        plan = choose_dial_plan(mode="always", dial="hostname", up_ports=[18766, 18767])
+        self.assertEqual(plan.via, "socks_first")
+        self.assertEqual(plan.ports(), (18766, 18767))
+        empty = choose_dial_plan(mode="always", dial="hostname", up_ports=[])
+        self.assertEqual(empty.via, "direct")
 
     def test_host_name(self) -> None:
         self.assertEqual(normalize_ssh_host("relay"), "relay")
         self.assertEqual(normalize_ssh_host("  "), "")
         with self.assertRaises(ValueError):
             normalize_ssh_host("relay;rm")
+        self.assertEqual(normalize_ssh_hosts("relay\nbackup, relay"), ["relay", "backup"])
+        with self.assertRaises(ValueError):
+            normalize_ssh_hosts("ok\nbad host")
+
+
+class SocksFailoverTests(unittest.TestCase):
+    def test_tries_next_port(self) -> None:
+        proxy = ConnectProxy(
+            pool=IpPool(quarantine_seconds=1, pool_ttl_seconds=1),
+            hosts=("api2.cursor.sh",),
+            bind="127.0.0.1",
+            port=0,
+            he_parallel=1,
+            he_timeout=0.2,
+        )
+        seen: list[int] = []
+
+        def fake(host, port, dest, dport, timeout=None):
+            seen.append(port)
+            if port == 18766:
+                raise OSError("down")
+            return socket.socket()
+
+        plan = DialPlan(
+            via="socks_first",
+            socks_port=18766,
+            socks_ports=(18766, 18767),
+            dial_by="hostname",
+        )
+        with patch("cursor_net_accelerator.connect_proxy.socks5_connect", fake):
+            sock = proxy._dial_socks("api2.cursor.sh", plan)
+        self.assertEqual(seen, [18766, 18767])
+        assert sock is not None
+        sock.close()
 
 
 class SshCommandTests(unittest.TestCase):
@@ -191,9 +237,15 @@ class ConfigRoundtripTests(unittest.TestCase):
                 got = user_config.load()
                 self.assertEqual(got["relay_mode"], "fallback")
                 self.assertEqual(got["relay_ssh_host"], "relay")
+                self.assertEqual(got["relay_ssh_hosts"], "relay")
                 self.assertEqual(got["relay_dial"], "ip")
+                user_config.update(relay_ssh_hosts="relay\nbackup, relay")
+                listed = user_config.load()
+                self.assertEqual(listed["relay_ssh_hosts"], "relay,backup")
+                self.assertEqual(listed["relay_ssh_host"], "relay")
                 user_config.update(relay_ssh_host="bad host")
                 self.assertEqual(user_config.load()["relay_ssh_host"], "")
+                self.assertEqual(user_config.load()["relay_ssh_hosts"], "")
         finally:
             if old is None:
                 os.environ.pop("CURSOR_NET_ACCEL_STATE_DIR", None)

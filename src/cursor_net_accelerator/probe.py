@@ -117,6 +117,32 @@ def probe_via_socks(
         return False, None, f"{type(exc).__name__}: {exc}"
 
 
+def probe_ip_via_socks(
+    socks_port: int,
+    ip: str,
+    *,
+    sni: str,
+    timeout: float = 4.0,
+) -> tuple[bool, float | None, str | None]:
+    """经某台中转连指定 IP:443，TLS 握手成功才算这条路径通。"""
+    t0 = time.perf_counter()
+    try:
+        raw = socks5_connect(
+            "127.0.0.1",
+            int(socks_port),
+            ip,
+            443,
+            timeout=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return False, None, f"{type(exc).__name__}: {exc}"
+    connect_ms = (time.perf_counter() - t0) * 1000
+    tls_err = _optional_tls(raw, sni, timeout)
+    if tls_err:
+        return False, connect_ms, tls_err
+    return True, connect_ms, None
+
+
 def probe_host(
     hostname: str,
     settings: Settings,

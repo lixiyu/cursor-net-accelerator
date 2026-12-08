@@ -5,6 +5,7 @@ import select
 import socket
 import threading
 import time
+from dataclasses import replace
 from typing import Callable
 
 from .pool import IpPool
@@ -200,28 +201,36 @@ class ConnectProxy:
         return self._dial_he(hostname)
 
     def _dial_socks(self, hostname: str, plan: DialPlan) -> socket.socket | None:
-        timeout = max(self.he_timeout, 8.0)
-        try:
-            if plan.dial_by == "ip":
-                sock = self._dial_socks_ips(hostname, plan, timeout)
-            else:
-                sock = socks5_connect(
-                    plan.socks_host,
-                    plan.socks_port,
-                    hostname,
-                    443,
-                    timeout=timeout,
-                )
-                log.info(
-                    "SOCKS %s via %s:%s (hostname)",
-                    hostname,
-                    plan.socks_host,
-                    plan.socks_port,
-                )
-            return sock
-        except OSError as exc:
-            log.warning("SOCKS %s 失败: %s", hostname, exc)
+        ports = plan.ports()
+        if not ports:
             return None
+        timeout = max(self.he_timeout, 8.0)
+        for port in ports:
+            attempt = replace(plan, socks_port=port)
+            try:
+                if attempt.dial_by == "ip":
+                    sock = self._dial_socks_ips(hostname, attempt, timeout)
+                else:
+                    sock = socks5_connect(
+                        attempt.socks_host,
+                        attempt.socks_port,
+                        hostname,
+                        443,
+                        timeout=timeout,
+                    )
+                    log.info(
+                        "SOCKS %s via %s:%s (hostname)",
+                        hostname,
+                        attempt.socks_host,
+                        attempt.socks_port,
+                    )
+            except OSError as exc:
+                log.warning("SOCKS %s via :%s 失败: %s", hostname, port, exc)
+                continue
+            if sock is not None:
+                return sock
+            log.warning("SOCKS %s via :%s 失败，试下一条", hostname, port)
+        return None
 
     def _dial_socks_ips(
         self,

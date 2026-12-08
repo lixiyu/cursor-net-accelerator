@@ -1,4 +1,4 @@
-"""本机 ssh -D：由 SSH 配置连到中转机，在本地开一个 SOCKS5。"""
+"""本机 ssh -D：由 SSH 配置连到中转机，在本地开一个 SOCKS5。可同时开多台。"""
 
 from __future__ import annotations
 
@@ -7,10 +7,11 @@ import socket
 import subprocess
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
-from .relay import normalize_ssh_host
+from .relay import assign_relay_ports, normalize_ssh_host
 
 log = logging.getLogger(__name__)
 
@@ -55,8 +56,24 @@ def port_open(port: int, timeout: float = 0.3) -> bool:
         return False
 
 
+@dataclass
+class _Channel:
+    host: str
+    port: int
+    log_path: Path
+    proc: subprocess.Popen[bytes] | None = None
+    log_fp: Any = None
+    healthy: bool = False
+    last_error: str | None = None
+    reachable: bool | None = None
+    reach_ms: float | None = None
+    reach_error: str | None = None
+    probed_at: float = 0.0
+    ips: list[dict[str, Any]] = field(default_factory=list)
+
+
 class RelaySupervisor:
-    """按配置拉起或停掉 ssh -D，并隔一会儿测一次隧道能不能接到 Cursor。"""
+    """按配置拉起或停掉多条 ssh -D。前面的机器优先，后面的作备用。"""
 
     def __init__(
         self,
@@ -73,16 +90,11 @@ class RelaySupervisor:
         self._probe = probe
         self._on_change = on_change
         self.mode = "off"
-        self.ssh_host = ""
+        self.ssh_hosts: list[str] = []
         self.local_port = 18766
         self.dial = "hostname"
-        self.last_error: str | None = None
-        self.reachable: bool | None = None
-        self.reach_ms: float | None = None
-        self.reach_error: str | None = None
-        self._healthy = False
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._log_fp = None
+        self._channels: dict[str, _Channel] = {}
+        self._order: list[str] = []
         self._thread: threading.Thread | None = None
         self._last_sig: tuple | None = None
 
@@ -90,25 +102,32 @@ class RelaySupervisor:
         self,
         *,
         mode: str,
-        ssh_host: str,
         local_port: int,
         dial: str,
+        ssh_host: str = "",
+        ssh_hosts: list[str] | tuple[str, ...] | None = None,
     ) -> None:
+        if ssh_hosts is None:
+            hosts = [ssh_host] if ssh_host else []
+        else:
+            hosts = [host for host in ssh_hosts if host]
         with self._lock:
             changed = (
                 mode != self.mode
-                or ssh_host != self.ssh_host
+                or hosts != self.ssh_hosts
                 or int(local_port) != self.local_port
                 or dial != self.dial
             )
             self.mode = mode
-            self.ssh_host = ssh_host
+            self.ssh_hosts = list(hosts)
             self.local_port = int(local_port)
             self.dial = dial
             if changed:
-                self.reachable = None
-                self.reach_ms = None
-                self.reach_error = None
+                for channel in self._channels.values():
+                    channel.reachable = None
+                    channel.reach_ms = None
+                    channel.reach_error = None
+                    channel.ips = []
         self._wake.set()
 
     def start(self) -> None:
@@ -119,68 +138,65 @@ class RelaySupervisor:
 
     def stop(self) -> None:
         self._wake.set()
-        self._stop_proc()
+        self._stop_all()
         if self._thread is not None:
             self._thread.join(timeout=3)
             self._thread = None
 
     def tunnel_up(self) -> bool:
+        return bool(self.up_ports())
+
+    def up_ports(self) -> list[int]:
+        return [port for _host, port in self.up_endpoints()]
+
+    def up_endpoints(self) -> list[tuple[str, int]]:
         with self._lock:
-            return self._healthy
+            found: list[tuple[str, int]] = []
+            for host in self._order:
+                channel = self._channels.get(host)
+                if channel is not None and channel.healthy:
+                    found.append((channel.host, channel.port))
+            return found
+
+    def set_ip_rows(self, port: int, rows: list[dict[str, Any]]) -> None:
+        with self._lock:
+            for channel in self._channels.values():
+                if channel.port == int(port):
+                    channel.ips = list(rows)
+                    return
 
     def status(self) -> dict:
         with self._lock:
-            running = self._proc is not None and self._proc.poll() is None
-            should = self.mode in ("always", "fallback") and bool(self.ssh_host)
-            return {
-                "mode": self.mode,
-                "ssh_host": self.ssh_host,
-                "dial": self.dial,
-                "local_port": self.local_port,
-                "listen": f"127.0.0.1:{self.local_port}" if should else None,
-                "running": running,
-                "healthy": self._healthy,
-                "reachable": self.reachable,
-                "reach_ms": None if self.reach_ms is None else round(self.reach_ms, 1),
-                "error": self._error_text_locked(),
-                "note": self._note_locked(),
-            }
+            return self._status_locked()
 
     def loop(self) -> None:
-        backoff = 1.0
-        probed_at = 0.0
         while not self._stop.is_set():
             self._wake.clear()
             with self._lock:
-                should = self.mode in ("always", "fallback") and bool(self.ssh_host)
-                host = self.ssh_host
-                port = self.local_port
+                should = self.mode in ("always", "fallback") and bool(self.ssh_hosts)
+                hosts = list(self.ssh_hosts)
+                base = self.local_port
             if not should:
-                self._stop_proc()
-                self._set_healthy(False)
-                self._wait(0.4)
+                self._stop_all()
+                self._notify()
+                if self._wait(0.4):
+                    break
                 continue
-            if not self._proc_ok(port):
-                self._set_healthy(False)
-                err = self._spawn(host, port)
-                if not self._proc_ok(port):
-                    with self._lock:
-                        self.last_error = err or self._tail_log() or "中转端口未就绪"
-                    self._notify()
-                    if self._wait(backoff):
-                        break
-                    backoff = min(30.0, backoff * 2)
-                    continue
-            backoff = 1.0
-            with self._lock:
-                self.last_error = None
-            self._set_healthy(True)
-            now = time.monotonic()
-            if now - probed_at >= 20:
-                probed_at = now
-                self._run_probe(port)
-            self._wait(2.0)
-        self._stop_proc()
+            try:
+                desired = assign_relay_ports(hosts, base)
+            except ValueError as exc:
+                self._stop_all()
+                log.warning("relay ports: %s", exc)
+                self._notify()
+                if self._wait(2.0):
+                    break
+                continue
+            self._reconcile(desired)
+            self._probe_due()
+            self._notify()
+            if self._wait(2.0):
+                break
+        self._stop_all()
 
     def _wait(self, seconds: float) -> bool:
         if self._stop.is_set():
@@ -188,50 +204,102 @@ class RelaySupervisor:
         self._wake.wait(seconds)
         return self._stop.is_set()
 
-    def _spawn(self, host: str, port: int) -> str | None:
-        self._stop_proc()
+    def _reconcile(self, desired: list[tuple[str, int]]) -> None:
+        wanted = {host: port for host, port in desired}
+        with self._lock:
+            stale = [
+                host
+                for host, channel in self._channels.items()
+                if wanted.get(host) != channel.port
+            ]
+        for host in stale:
+            with self._lock:
+                channel = self._channels.pop(host, None)
+            if channel is not None:
+                self._stop_channel(channel)
+        order: list[str] = []
+        for host, port in desired:
+            with self._lock:
+                channel = self._channels.get(host)
+                if channel is None:
+                    channel = _Channel(
+                        host=host,
+                        port=port,
+                        log_path=self._log_for(port),
+                    )
+                    self._channels[host] = channel
+            if not self._channel_ok(channel):
+                channel.healthy = False
+                err = self._spawn(channel)
+                if self._channel_ok(channel):
+                    channel.healthy = True
+                    channel.last_error = None
+                else:
+                    channel.healthy = False
+                    channel.last_error = err or self._tail(channel.log_path) or "中转端口未就绪"
+            else:
+                channel.healthy = True
+                channel.last_error = None
+            order.append(host)
+        with self._lock:
+            self._order = order
+
+    def _probe_due(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            due = [
+                channel
+                for host in self._order
+                if (channel := self._channels.get(host)) is not None
+                and channel.healthy
+                and now - channel.probed_at >= 20
+            ]
+        for channel in due:
+            channel.probed_at = now
+            self._run_probe(channel)
+
+    def _spawn(self, channel: _Channel) -> str | None:
+        self._stop_channel(channel)
         try:
-            cmd = build_ssh_command(host, port)
+            cmd = build_ssh_command(channel.host, channel.port)
         except ValueError as exc:
             return str(exc)
         try:
-            self._log_path.parent.mkdir(parents=True, exist_ok=True)
-            self._log_fp = open(self._log_path, "ab", buffering=0)
+            channel.log_path.parent.mkdir(parents=True, exist_ok=True)
+            channel.log_fp = open(channel.log_path, "ab", buffering=0)
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
-                stdout=self._log_fp,
+                stdout=channel.log_fp,
                 stderr=subprocess.STDOUT,
             )
         except OSError as exc:
             return f"无法启动 ssh：{exc}"
-        with self._lock:
-            self._proc = proc
-        log.info("relay ssh -D 127.0.0.1:%s %s", port, host)
+        channel.proc = proc
+        log.info("relay ssh -D 127.0.0.1:%s %s", channel.port, channel.host)
         deadline = time.time() + 8
         while time.time() < deadline and not self._stop.is_set():
             if proc.poll() is not None:
-                return self._tail_log() or f"ssh 退出码 {proc.returncode}"
-            if port_open(port):
+                return self._tail(channel.log_path) or f"ssh 退出码 {proc.returncode}"
+            if port_open(channel.port):
                 return None
             time.sleep(0.2)
         if proc.poll() is not None:
-            return self._tail_log() or f"ssh 退出码 {proc.returncode}"
-        return self._tail_log() or "中转端口未就绪"
+            return self._tail(channel.log_path) or f"ssh 退出码 {proc.returncode}"
+        return self._tail(channel.log_path) or "中转端口未就绪"
 
-    def _proc_ok(self, port: int) -> bool:
-        with self._lock:
-            proc = self._proc
+    def _channel_ok(self, channel: _Channel) -> bool:
+        proc = channel.proc
         if proc is None or proc.poll() is not None:
             return False
-        return port_open(port)
+        return port_open(channel.port)
 
-    def _stop_proc(self) -> None:
-        with self._lock:
-            proc = self._proc
-            self._proc = None
-            fp = self._log_fp
-            self._log_fp = None
+    def _stop_channel(self, channel: _Channel) -> None:
+        proc = channel.proc
+        channel.proc = None
+        fp = channel.log_fp
+        channel.log_fp = None
+        channel.healthy = False
         if proc is not None and proc.poll() is None:
             proc.terminate()
             try:
@@ -248,65 +316,126 @@ class RelaySupervisor:
             except OSError:
                 pass
 
-    def _run_probe(self, port: int) -> None:
+    def _stop_all(self) -> None:
+        with self._lock:
+            channels = list(self._channels.values())
+            self._channels.clear()
+            self._order = []
+        for channel in channels:
+            self._stop_channel(channel)
+
+    def _run_probe(self, channel: _Channel) -> None:
         try:
-            ok, ms, err = self._probe(port)
+            ok, ms, err = self._probe(channel.port)
         except Exception as exc:  # noqa: BLE001
             ok, ms, err = False, None, str(exc)
-        with self._lock:
-            self.reachable = bool(ok)
-            self.reach_ms = ms
-            self.reach_error = None if ok else err
-        self._notify()
+        channel.reachable = bool(ok)
+        channel.reach_ms = ms
+        channel.reach_error = None if ok else err
 
-    def _set_healthy(self, healthy: bool) -> None:
-        with self._lock:
-            self._healthy = healthy
-            if not healthy:
-                self.reachable = None
-                self.reach_ms = None
-        self._notify()
+    def _log_for(self, port: int) -> Path:
+        return self._log_path.with_name(f"relay-ssh-{int(port)}.log")
+
+    def _status_locked(self) -> dict:
+        servers = [self._server_locked(self._channels[host]) for host in self._order if host in self._channels]
+        healthy_n = sum(1 for row in servers if row["healthy"])
+        first = self.ssh_hosts[0] if self.ssh_hosts else ""
+        running = any(row["running"] for row in servers)
+        return {
+            "mode": self.mode,
+            "ssh_host": first,
+            "ssh_hosts": list(self.ssh_hosts),
+            "dial": self.dial,
+            "local_port": self.local_port,
+            "listen": servers[0]["listen"] if servers else None,
+            "running": running,
+            "healthy": healthy_n > 0,
+            "reachable": servers[0]["reachable"] if servers else None,
+            "reach_ms": servers[0]["reach_ms"] if servers else None,
+            "error": next((row["error"] for row in servers if row["error"]), None),
+            "note": self._note_locked(servers, healthy_n),
+            "servers": servers,
+        }
+
+    def _server_locked(self, channel: _Channel) -> dict:
+        running = channel.proc is not None and channel.proc.poll() is None
+        return {
+            "ssh_host": channel.host,
+            "local_port": channel.port,
+            "listen": f"127.0.0.1:{channel.port}",
+            "running": running,
+            "healthy": channel.healthy,
+            "reachable": channel.reachable,
+            "reach_ms": None if channel.reach_ms is None else round(channel.reach_ms, 1),
+            "error": self._channel_error(channel),
+            "note": self._channel_note(channel),
+            "ips": list(channel.ips),
+        }
+
+    def _channel_error(self, channel: _Channel) -> str | None:
+        if not channel.healthy and channel.last_error:
+            return channel.last_error
+        if channel.healthy and channel.reachable is False:
+            return channel.reach_error
+        return None
+
+    def _channel_note(self, channel: _Channel) -> str:
+        if not channel.healthy:
+            return channel.last_error or "正在连接中转机"
+        if channel.reachable is True:
+            if channel.reach_ms is not None:
+                return f"中转可用，探测 {channel.reach_ms:.0f}ms"
+            return "中转可用"
+        if channel.reachable is False:
+            return channel.reach_error or "隧道已开，但没接到 Cursor"
+        return "隧道已开，正在确认能不能接到 Cursor"
+
+    def _note_locked(self, servers: list[dict], healthy_n: int) -> str:
+        if self.mode == "off":
+            return "直连，不启用中转"
+        if not self.ssh_hosts:
+            return "还没有填写中转机"
+        total = len(servers) or len(self.ssh_hosts)
+        if healthy_n <= 0:
+            for row in servers:
+                if row.get("error"):
+                    return str(row["error"])
+            return "正在连接中转机"
+        if healthy_n == total:
+            if total == 1:
+                return str(servers[0]["note"])
+            return f"{total} 台中转可用，按填写顺序备用"
+        return f"{healthy_n}/{total} 台中转可用，没就绪的会跳过"
 
     def _notify(self) -> None:
         with self._lock:
-            sig = (self.mode, self.ssh_host, self._healthy, self.last_error, self.reachable)
+            sig = (
+                self.mode,
+                tuple(self.ssh_hosts),
+                tuple(
+                    (
+                        host,
+                        self._channels[host].healthy,
+                        self._channels[host].last_error,
+                        self._channels[host].reachable,
+                    )
+                    for host in self._order
+                    if host in self._channels
+                ),
+            )
             if sig == self._last_sig:
                 return
             self._last_sig = sig
-            info = self.status()
+            info = self._status_locked()
         if self._on_change is not None:
             try:
                 self._on_change(info)
             except Exception:  # noqa: BLE001
                 log.debug("relay on_change failed", exc_info=True)
 
-    def _error_text_locked(self) -> str | None:
-        if self.mode == "off":
-            return None
-        if self.last_error and not self._healthy:
-            return self.last_error
-        if self._healthy and self.reachable is False:
-            return self.reach_error
-        return None
-
-    def _note_locked(self) -> str:
-        if self.mode == "off":
-            return "直连，不启用中转"
-        if not self.ssh_host:
-            return "还没有填写中转机"
-        if not self._healthy:
-            return self.last_error or "正在连接中转机"
-        if self.reachable is True:
-            if self.reach_ms is not None:
-                return f"中转可用，探测 {self.reach_ms:.0f}ms"
-            return "中转可用"
-        if self.reachable is False:
-            return self.reach_error or "隧道已开，但没接到 Cursor"
-        return "隧道已开，正在确认能不能接到 Cursor"
-
-    def _tail_log(self) -> str:
+    def _tail(self, path: Path) -> str:
         try:
-            lines = self._log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             return ""
         for line in reversed(lines):

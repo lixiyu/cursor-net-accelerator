@@ -129,17 +129,26 @@ def create_app(service: AcceleratorService) -> FastAPI:
             body = await request.json()
             body = body if isinstance(body, dict) else {}
             mode = body.get("mode")
-            ssh_host = body.get("ssh_host")
+            ssh_hosts = body.get("ssh_hosts", body.get("ssh_host"))
             dial = body.get("dial")
+            hosts_given = "ssh_hosts" in body or "ssh_host" in body
         else:
             form = await request.form()
             mode = form.get("mode")
-            ssh_host = form.get("ssh_host")
+            if form.get("ssh_hosts") is not None:
+                ssh_hosts = form.get("ssh_hosts")
+                hosts_given = True
+            elif form.get("ssh_host") is not None:
+                ssh_hosts = form.get("ssh_host")
+                hosts_given = True
+            else:
+                ssh_hosts = None
+                hosts_given = False
             dial = form.get("dial")
         try:
             applied = service.set_relay(
                 mode=None if mode is None else str(mode),
-                ssh_host=None if ssh_host is None else str(ssh_host),
+                ssh_hosts=None if not hosts_given else ssh_hosts,
                 dial=None if dial is None else str(dial),
             )
         except ValueError as exc:

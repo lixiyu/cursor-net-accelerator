@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from typing import Any
 
@@ -18,11 +19,12 @@ from .dns_server import DnsService
 from .health import HealthHistory, ok_segment_seconds
 from .observe import EventStore
 from .paths import config_path, data_dir
-from .relay import choose_dial_plan, normalize_dial, normalize_mode, normalize_ssh_host
+from .relay import choose_dial_plan, normalize_dial, normalize_mode, normalize_ssh_hosts
+from .relay_health import RelayHealthHistory
 from .ssh_tunnel import RelaySupervisor
 from .peer_watch import PeerWatcher
 from .pool import IpPool
-from .probe import probe_host, probe_via_socks
+from .probe import probe_host, probe_ip_via_socks, probe_via_socks
 from .probe_schedule import interval_for_age, tiers_public
 from .resolver_macos import activate as resolver_activate
 from .resolver_macos import neutralize as resolver_neutralize
@@ -44,6 +46,10 @@ class AcceleratorService:
         )
         self.cursor_avail = CursorAvailHistory(
             retention_hours=max(24.0, float(settings.health_retention_hours)),
+            hold_seconds=settings.health_hold_seconds,
+        )
+        self.relay_health = RelayHealthHistory(
+            retention_hours=settings.health_retention_hours,
             hold_seconds=settings.health_hold_seconds,
         )
         self._mode_lock = threading.Lock()
@@ -75,9 +81,10 @@ class AcceleratorService:
             probe=self._probe_relay,
             on_change=self._on_relay_change,
         )
+        self._relay_ip_lock = threading.Lock()
         self.relay.configure(
             mode=settings.relay_mode,
-            ssh_host=settings.relay_ssh_host,
+            ssh_hosts=list(settings.relay_ssh_hosts),
             local_port=settings.relay_local_port,
             dial=settings.relay_dial,
         )
@@ -119,9 +126,8 @@ class AcceleratorService:
     def _dial_plan(self):
         return choose_dial_plan(
             mode=self.settings.relay_mode,
-            tunnel_up=self.relay.tunnel_up(),
             dial=self.settings.relay_dial,
-            local_port=self.settings.relay_local_port,
+            up_ports=self.relay.up_ports(),
         )
 
     def _probe_relay(self, local_port: int):
@@ -139,46 +145,56 @@ class AcceleratorService:
             error=info.get("error") or "",
             note=info.get("note") or "",
         )
+        if info.get("healthy"):
+            threading.Thread(
+                target=self._probe_relay_paths,
+                name="relay-ip",
+                daemon=True,
+            ).start()
 
     def set_relay(
         self,
         *,
         mode: str | None = None,
         ssh_host: str | None = None,
+        ssh_hosts: object | None = None,
         dial: str | None = None,
     ) -> dict[str, Any]:
         new_mode = self.settings.relay_mode if mode is None else normalize_mode(mode)
-        new_host = (
-            self.settings.relay_ssh_host
-            if ssh_host is None
-            else normalize_ssh_host(ssh_host)
-        )
+        if ssh_hosts is not None:
+            new_hosts = normalize_ssh_hosts(ssh_hosts)
+        elif ssh_host is not None:
+            new_hosts = normalize_ssh_hosts(ssh_host)
+        else:
+            new_hosts = list(self.settings.relay_ssh_hosts)
         new_dial = self.settings.relay_dial if dial is None else normalize_dial(dial)
-        if new_mode != "off" and not new_host:
+        if new_mode != "off" and not new_hosts:
             raise ValueError("先填写中转机名称")
         from . import user_config
 
         user_config.update(
             relay_mode=new_mode,
-            relay_ssh_host=new_host,
+            relay_ssh_hosts=",".join(new_hosts),
             relay_dial=new_dial,
         )
         self.settings = replace(
             self.settings,
             relay_mode=new_mode,
-            relay_ssh_host=new_host,
+            relay_ssh_host=new_hosts[0] if new_hosts else "",
+            relay_ssh_hosts=tuple(new_hosts),
             relay_dial=new_dial,
         )
         self.relay.configure(
             mode=new_mode,
-            ssh_host=new_host,
+            ssh_hosts=new_hosts,
             local_port=self.settings.relay_local_port,
             dial=new_dial,
         )
         self.store.emit(
             "relay",
             mode=new_mode,
-            ssh_host=new_host,
+            ssh_host=new_hosts[0] if new_hosts else "",
+            ssh_hosts=list(new_hosts),
             dial=new_dial,
             note={
                 "off": "出口改为直连",
@@ -359,6 +375,7 @@ class AcceleratorService:
                     self.store.emit("probe_error", hostname=host, error=str(exc))
             self._last_probe_at = time.monotonic()
             self._apply_ok_weights()
+            self._probe_relay_paths()
 
     def _apply_ok_weights(self) -> None:
         """用健康图上的绿色色块长度，给每个 IP 排选路顺序。"""
@@ -374,6 +391,76 @@ class AcceleratorService:
                 if row.get("ip")
             }
             self.pool.set_ok_weights(host, weights)
+
+    def _probe_relay_paths(self) -> None:
+        """每台已就绪的中转单独探一遍当前已知 IP。结果不进入直连健康图。"""
+        if self.settings.relay_mode == "off":
+            return
+        endpoints = self.relay.up_endpoints()
+        if not endpoints:
+            return
+        if not self._relay_ip_lock.acquire(blocking=False):
+            return
+        try:
+            targets: list[tuple[str, str]] = []
+            seen: set[tuple[str, str]] = set()
+            snap = self.pool.snapshot()
+            for host in self.settings.hosts:
+                block = snap.get(host) or {}
+                for row in block.get("entries") or []:
+                    ip = str((row or {}).get("ip") or "")
+                    if not ip:
+                        continue
+                    key = (host, ip)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    targets.append(key)
+            if not targets:
+                return
+
+            def one(port: int, host: str, ip: str) -> tuple[int, str, str, bool, float | None, str | None]:
+                ok, ms, err = probe_ip_via_socks(port, ip, sni=host, timeout=4.0)
+                return port, host, ip, bool(ok), ms, err
+
+            grouped: dict[int, list[dict[str, Any]]] = {port: [] for _name, port in endpoints}
+            names = {port: name for name, port in endpoints}
+            workers = min(8, max(1, len(endpoints) * len(targets)))
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [
+                    ex.submit(one, port, host, ip)
+                    for _name, port in endpoints
+                    for host, ip in targets
+                ]
+                for fut in as_completed(futs):
+                    port, host, ip, ok, ms, err = fut.result()
+                    grouped.setdefault(port, []).append(
+                        {
+                            "hostname": host,
+                            "ip": ip,
+                            "ok": ok,
+                            "ms": None if ms is None else round(ms, 1),
+                            "error": err,
+                        }
+                    )
+            order = {key: index for index, key in enumerate(targets)}
+            probed_at = time.time()
+            for port, rows in grouped.items():
+                rows.sort(key=lambda row: order.get((row["hostname"], row["ip"]), 0))
+                self.relay.set_ip_rows(port, rows)
+                relay_name = names.get(port) or ""
+                self.relay_health.add_round(
+                    relay_name,
+                    [
+                        (row["hostname"], row["ip"], bool(row["ok"]), row["ms"])
+                        for row in rows
+                    ],
+                    ts=probed_at,
+                )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("relay path probe skipped: %s", exc)
+        finally:
+            self._relay_ip_lock.release()
 
     def status_payload(self) -> dict[str, Any]:
         mode = self.get_routing_mode()
@@ -408,6 +495,7 @@ class AcceleratorService:
                 },
             },
             "relay": self.relay.status(),
+            "relay_health": self.relay_health.timelines(),
             "probe_schedule": {
                 "tier": tier_name,
                 "tier_label": tier_label,

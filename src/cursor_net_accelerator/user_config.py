@@ -11,7 +11,7 @@ from .relay import (
     normalize_dial,
     normalize_local_port,
     normalize_mode,
-    normalize_ssh_host,
+    normalize_ssh_hosts,
 )
 
 log = logging.getLogger(__name__)
@@ -27,6 +27,7 @@ DEFAULTS: dict[str, Any] = {
     # off=直连；always=先走中转；fallback=直连失败再走中转
     "relay_mode": "off",
     "relay_ssh_host": "",
+    "relay_ssh_hosts": "",
     "relay_local_port": 18766,
     "relay_dial": "hostname",
 }
@@ -75,11 +76,18 @@ def load() -> dict[str, Any]:
     except ValueError:
         out["relay_dial"] = "hostname"
     try:
-        out["relay_ssh_host"] = normalize_ssh_host(str(out.get("relay_ssh_host") or ""))
+        hosts = normalize_ssh_hosts(out.get("relay_ssh_hosts") or "")
     except ValueError:
-        out["relay_ssh_host"] = ""
+        hosts = []
+    if not hosts:
+        try:
+            hosts = normalize_ssh_hosts(out.get("relay_ssh_host") or "")
+        except ValueError:
+            hosts = []
+    out["relay_ssh_hosts"] = ",".join(hosts)
+    out["relay_ssh_host"] = hosts[0] if hosts else ""
     out["relay_local_port"] = normalize_local_port(out.get("relay_local_port"), 18766)
-    if out["relay_mode"] != "off" and not out["relay_ssh_host"]:
+    if out["relay_mode"] != "off" and not hosts:
         out["relay_mode"] = "off"
     return out
 
@@ -87,6 +95,17 @@ def load() -> dict[str, Any]:
 def update(**kwargs: Any) -> dict[str, Any]:
     """Merge kwargs into config file and return full config."""
     cur = load()
+    if "relay_ssh_host" in kwargs and "relay_ssh_hosts" not in kwargs:
+        kwargs = dict(kwargs)
+        kwargs["relay_ssh_hosts"] = kwargs["relay_ssh_host"]
+    if "relay_ssh_hosts" in kwargs:
+        kwargs = dict(kwargs)
+        try:
+            hosts = normalize_ssh_hosts(kwargs["relay_ssh_hosts"])
+        except ValueError:
+            hosts = []
+        kwargs["relay_ssh_hosts"] = ",".join(hosts)
+        kwargs["relay_ssh_host"] = hosts[0] if hosts else ""
     for k, v in kwargs.items():
         if k in DEFAULTS:
             cur[k] = v
@@ -131,6 +150,7 @@ def _to_toml(data: dict[str, Any]) -> str:
         "",
         f'relay_mode = "{_esc(str(data.get("relay_mode") or "off"))}"',
         f'relay_ssh_host = "{_esc(str(data.get("relay_ssh_host") or ""))}"',
+        f'relay_ssh_hosts = "{_esc(str(data.get("relay_ssh_hosts") or ""))}"',
         f"relay_local_port = {int(data.get('relay_local_port') or 18766)}",
         f'relay_dial = "{_esc(str(data.get("relay_dial") or "hostname"))}"',
         "",

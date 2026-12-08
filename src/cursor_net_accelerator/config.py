@@ -4,7 +4,12 @@ import os
 from dataclasses import dataclass, replace
 
 from . import user_config
-from .relay import normalize_dial, normalize_local_port, normalize_mode, normalize_ssh_host
+from .relay import (
+    normalize_dial,
+    normalize_local_port,
+    normalize_mode,
+    normalize_ssh_hosts,
+)
 
 
 def _csv(name: str, default: str) -> tuple[str, ...]:
@@ -70,6 +75,7 @@ class Settings:
     probe_min_gap: float
     relay_mode: str  # off | always | fallback
     relay_ssh_host: str
+    relay_ssh_hosts: tuple[str, ...]
     relay_local_port: int
     relay_dial: str  # hostname | ip
 
@@ -106,14 +112,15 @@ class Settings:
                 relay_mode = normalize_mode(env_mode)
             except ValueError:
                 relay_mode = "off"
-        relay_host = str(uc.get("relay_ssh_host") or "")
+        hosts_src = str(uc.get("relay_ssh_hosts") or "") or str(uc.get("relay_ssh_host") or "")
         env_host = os.environ.get("CURSOR_NET_ACCEL_RELAY_SSH_HOST")
         if env_host is not None:
-            relay_host = env_host
+            hosts_src = env_host
         try:
-            relay_host = normalize_ssh_host(relay_host)
+            relay_hosts = tuple(normalize_ssh_hosts(hosts_src))
         except ValueError:
-            relay_host = ""
+            relay_hosts = ()
+        relay_host = relay_hosts[0] if relay_hosts else ""
         relay_port = normalize_local_port(
             os.environ.get("CURSOR_NET_ACCEL_RELAY_PORT", uc.get("relay_local_port")),
             18766,
@@ -125,7 +132,7 @@ class Settings:
                 relay_dial = normalize_dial(env_dial)
             except ValueError:
                 relay_dial = "hostname"
-        if relay_mode != "off" and not relay_host:
+        if relay_mode != "off" and not relay_hosts:
             relay_mode = "off"
 
         health_h = _float("CURSOR_NET_ACCEL_HEALTH_RETENTION_HOURS", 6.0)
@@ -170,6 +177,7 @@ class Settings:
             probe_min_gap=min_gap,
             relay_mode=relay_mode,
             relay_ssh_host=relay_host,
+            relay_ssh_hosts=relay_hosts,
             relay_local_port=relay_port,
             relay_dial=relay_dial,
         )
