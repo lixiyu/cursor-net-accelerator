@@ -58,9 +58,16 @@ class CandidatePoolTests(unittest.TestCase):
         )
         self.assertEqual(pool.candidate_ips("api2.cursor.sh"), ["8.8.8.8"])
         self.assertEqual(pool.healthy_ips("api2.cursor.sh"), ["8.8.8.8", "1.1.1.1"])
-        # 绿色更长的排前面，即使延迟更高
+        # 连续通得更久的排前面，即使延迟更高
         pool.set_ok_weights("api2.cursor.sh", {"1.1.1.1": 5000.0, "8.8.8.8": 30.0})
         self.assertEqual(pool.healthy_ips("api2.cursor.sh"), ["1.1.1.1", "8.8.8.8"])
+        # 连续时长一样时，绿总时长更长的优先
+        pool.set_ok_weights(
+            "api2.cursor.sh",
+            {"1.1.1.1": 100.0, "8.8.8.8": 100.0},
+            totals={"1.1.1.1": 200.0, "8.8.8.8": 500.0},
+        )
+        self.assertEqual(pool.healthy_ips("api2.cursor.sh"), ["8.8.8.8", "1.1.1.1"])
 
     def test_dns_flip_known_ips_keeps_old_resolved(self) -> None:
         """DNS A→B 后，探测合并集仍须含旧 A（update 前 known_ips）。"""

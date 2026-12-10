@@ -46,8 +46,8 @@ class IpPool:
         self._candidate_stale = max(1.0, float(candidate_stale_seconds))
         self._lock = threading.RLock()
         self._hosts: dict[str, HostPool] = {}
-        # hostname -> ip -> 健康图绿色色块总秒数
-        self._ok_weights: dict[str, dict[str, float]] = {}
+        # hostname -> ip -> (最长连续绿秒, 绿总秒)
+        self._ok_weights: dict[str, dict[str, tuple[float, float]]] = {}
 
     def known_ips(self, hostname: str) -> list[str]:
         """池里见过的全部 IP，供本轮与「新 DNS」合并探测。
@@ -126,19 +126,31 @@ class IpPool:
             hp = self._hosts.get(hostname)
             return list(hp.resolved) if hp else []
 
-    def set_ok_weights(self, hostname: str, weights: dict[str, float]) -> None:
-        """写入各 IP 的绿色时长（秒）。选路按这个从长到短排。"""
-        cleaned: dict[str, float] = {}
+    def set_ok_weights(
+        self,
+        hostname: str,
+        weights: dict[str, float],
+        *,
+        totals: dict[str, float] | None = None,
+    ) -> None:
+        """写入各 IP 的稳定时长（最长连续绿秒）与可选的绿总秒。"""
+        cleaned: dict[str, tuple[float, float]] = {}
+        total_map = totals or {}
         for ip, sec in (weights or {}).items():
             try:
-                cleaned[str(ip)] = max(0.0, float(sec))
+                stable = max(0.0, float(sec))
             except (TypeError, ValueError):
                 continue
+            try:
+                total = max(0.0, float(total_map.get(ip, stable)))
+            except (TypeError, ValueError):
+                total = stable
+            cleaned[str(ip)] = (stable, total)
         with self._lock:
             self._ok_weights[hostname] = cleaned
 
     def healthy_ips(self, hostname: str) -> list[str]:
-        """选路用：当前探测健康的 IP。绿色时长越长越靠前，其次才比延迟。"""
+        """选路用：当前探测健康的 IP。连续通得越久越靠前，其次绿总时长，再比延迟。"""
         now = time.monotonic()
         with self._lock:
             hp = self._hosts.get(hostname)
@@ -157,7 +169,8 @@ class IpPool:
                 usable.append(e)
             usable.sort(
                 key=lambda e: (
-                    -weights.get(e.ip, 0.0),
+                    -weights.get(e.ip, (0.0, 0.0))[0],
+                    -weights.get(e.ip, (0.0, 0.0))[1],
                     e.connect_ms is None,
                     e.connect_ms if e.connect_ms is not None else 1e9,
                     e.ip not in resolved,

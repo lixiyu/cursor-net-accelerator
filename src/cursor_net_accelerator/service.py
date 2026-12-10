@@ -16,7 +16,7 @@ from .connect_proxy import ConnectProxy
 from .cursor_avail import CursorAvailHistory
 from .cursor_fail import CursorFailWatcher
 from .dns_server import DnsService
-from .health import HealthHistory, ok_segment_seconds
+from .health import HealthHistory, longest_ok_segment_seconds, ok_segment_seconds
 from .observe import EventStore
 from .paths import config_path, data_dir
 from .relay import choose_dial_plan, normalize_dial, normalize_mode, normalize_ssh_hosts
@@ -378,19 +378,23 @@ class AcceleratorService:
             self._probe_relay_paths()
 
     def _apply_ok_weights(self) -> None:
-        """用健康图上的绿色色块长度，给每个 IP 排选路顺序。"""
+        """用近几小时探测色条给 IP 打分：连续通得越久越优先，总绿时长其次。"""
         try:
             timelines = self.health.timelines()
         except Exception as exc:  # noqa: BLE001
             log.debug("ok weights skipped: %s", exc)
             return
         for host, block in (timelines.get("hosts") or {}).items():
-            weights = {
-                row["ip"]: ok_segment_seconds(row.get("slot_segments") or [])
-                for row in (block.get("ips") or [])
-                if row.get("ip")
-            }
-            self.pool.set_ok_weights(host, weights)
+            stable: dict[str, float] = {}
+            totals: dict[str, float] = {}
+            for row in block.get("ips") or []:
+                ip = row.get("ip")
+                if not ip:
+                    continue
+                segs = row.get("slot_segments") or []
+                stable[ip] = longest_ok_segment_seconds(segs)
+                totals[ip] = ok_segment_seconds(segs)
+            self.pool.set_ok_weights(host, stable, totals=totals)
 
     def _probe_relay_paths(self) -> None:
         """每台已就绪的中转单独探一遍当前已知 IP。结果不进入直连健康图。"""

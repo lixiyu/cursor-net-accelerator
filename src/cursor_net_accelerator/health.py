@@ -110,9 +110,8 @@ def hold_segments(
     ]
 
 
-def ok_segment_seconds(segments: list[dict[str, Any]]) -> float:
-    """绿色色块总时长（秒）。空白和红色不计入，算法与健康图同一套 hold 段。"""
-    total = 0.0
+def _ok_spans(segments: list[dict[str, Any]]) -> list[float]:
+    spans: list[float] = []
     for seg in segments or []:
         if seg.get("state") != "ok":
             continue
@@ -123,8 +122,19 @@ def ok_segment_seconds(segments: list[dict[str, Any]]) -> float:
             continue
         span = (end - start).total_seconds()
         if span > 0:
-            total += span
-    return total
+            spans.append(span)
+    return spans
+
+
+def ok_segment_seconds(segments: list[dict[str, Any]]) -> float:
+    """绿色色块总时长（秒）。空白和红色不计入，算法与健康图同一套 hold 段。"""
+    return sum(_ok_spans(segments))
+
+
+def longest_ok_segment_seconds(segments: list[dict[str, Any]]) -> float:
+    """最长连续绿色时长（秒）。衡量稳定，抖一下再通的不会靠总时长翻盘。"""
+    spans = _ok_spans(segments)
+    return max(spans) if spans else 0.0
 
 
 class HealthHistory:

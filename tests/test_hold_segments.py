@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import unittest
 
-from cursor_net_accelerator.health import hold_segments, ok_segment_seconds
+from cursor_net_accelerator.health import (
+    hold_segments,
+    longest_ok_segment_seconds,
+    ok_segment_seconds,
+)
 
 
 class HoldSegmentsTests(unittest.TestCase):
@@ -47,6 +51,36 @@ class HoldSegmentsTests(unittest.TestCase):
         self.assertAlmostEqual(epoch(segs[1]["start"]) - epoch(segs[0]["end"]), 600.0, delta=1.0)
         # 绿色权重只算绿块长度，红块和中间空白都不算
         self.assertAlmostEqual(ok_segment_seconds(segs), 600.0, delta=1.0)
+        self.assertAlmostEqual(longest_ok_segment_seconds(segs), 600.0, delta=1.0)
+
+    def test_longest_beats_fragmented_total(self) -> None:
+        # 两段绿各 200，总时长 400；另一条连续 350 更稳
+        fragmented = [
+            {
+                "start": "2026-01-01T00:00:00.000Z",
+                "end": "2026-01-01T00:03:20.000Z",
+                "state": "ok",
+            },
+            {
+                "start": "2026-01-01T00:10:00.000Z",
+                "end": "2026-01-01T00:13:20.000Z",
+                "state": "ok",
+            },
+        ]
+        steady = [
+            {
+                "start": "2026-01-01T00:00:00.000Z",
+                "end": "2026-01-01T00:05:50.000Z",
+                "state": "ok",
+            }
+        ]
+        self.assertAlmostEqual(ok_segment_seconds(fragmented), 400.0, delta=1.0)
+        self.assertAlmostEqual(longest_ok_segment_seconds(fragmented), 200.0, delta=1.0)
+        self.assertAlmostEqual(longest_ok_segment_seconds(steady), 350.0, delta=1.0)
+        self.assertGreater(
+            longest_ok_segment_seconds(steady),
+            longest_ok_segment_seconds(fragmented),
+        )
 
 
 if __name__ == "__main__":
